@@ -1,10 +1,12 @@
 import request from 'supertest';
+import type { App } from 'supertest/types';
 import {
   createTestApp,
   destroyTestApp,
   seedBalance,
   type TestContext,
 } from '../helpers/test-app.js';
+import type { BalanceRecord } from '../../src/balance/balance.repository.js';
 
 describe('Flow 8: Concurrency / Race Condition', () => {
   let ctx: TestContext;
@@ -28,22 +30,26 @@ describe('Flow 8: Concurrency / Race Condition', () => {
 
     // Fire two 3-day requests simultaneously
     const [res1, res2] = await Promise.all([
-      request(ctx.app.getHttpServer()).post('/requests').send({
-        empId: 'emp1',
-        locationId: 'loc1',
-        type: 'VACATION',
-        days: 3,
-        startDate: '2026-04-10',
-        endDate: '2026-04-12',
-      }),
-      request(ctx.app.getHttpServer()).post('/requests').send({
-        empId: 'emp1',
-        locationId: 'loc1',
-        type: 'VACATION',
-        days: 3,
-        startDate: '2026-04-15',
-        endDate: '2026-04-17',
-      }),
+      request(ctx.app.getHttpServer() as App)
+        .post('/requests')
+        .send({
+          empId: 'emp1',
+          locationId: 'loc1',
+          type: 'VACATION',
+          days: 3,
+          startDate: '2026-04-10',
+          endDate: '2026-04-12',
+        }),
+      request(ctx.app.getHttpServer() as App)
+        .post('/requests')
+        .send({
+          empId: 'emp1',
+          locationId: 'loc1',
+          type: 'VACATION',
+          days: 3,
+          startDate: '2026-04-15',
+          endDate: '2026-04-17',
+        }),
     ]);
 
     const statuses = [res1.status, res2.status].sort();
@@ -60,7 +66,7 @@ describe('Flow 8: Concurrency / Race Condition', () => {
     // Verify balance consistency
     const balance = ctx.db.db
       .prepare('SELECT * FROM balances WHERE emp_id = ? AND location_id = ?')
-      .get('emp1', 'loc1') as any;
+      .get('emp1', 'loc1') as BalanceRecord;
     expect(balance.reserved).toBe(3);
     expect(balance.total).toBe(5);
   });
@@ -69,22 +75,26 @@ describe('Flow 8: Concurrency / Race Condition', () => {
     seedBalance(ctx.db, 'emp1', 'loc1', 10);
 
     const [res1, res2] = await Promise.all([
-      request(ctx.app.getHttpServer()).post('/requests').send({
-        empId: 'emp1',
-        locationId: 'loc1',
-        type: 'VACATION',
-        days: 3,
-        startDate: '2026-04-10',
-        endDate: '2026-04-12',
-      }),
-      request(ctx.app.getHttpServer()).post('/requests').send({
-        empId: 'emp1',
-        locationId: 'loc1',
-        type: 'VACATION',
-        days: 3,
-        startDate: '2026-04-15',
-        endDate: '2026-04-17',
-      }),
+      request(ctx.app.getHttpServer() as App)
+        .post('/requests')
+        .send({
+          empId: 'emp1',
+          locationId: 'loc1',
+          type: 'VACATION',
+          days: 3,
+          startDate: '2026-04-10',
+          endDate: '2026-04-12',
+        }),
+      request(ctx.app.getHttpServer() as App)
+        .post('/requests')
+        .send({
+          empId: 'emp1',
+          locationId: 'loc1',
+          type: 'VACATION',
+          days: 3,
+          startDate: '2026-04-15',
+          endDate: '2026-04-17',
+        }),
     ]);
 
     expect(res1.status).toBe(201);
@@ -92,7 +102,7 @@ describe('Flow 8: Concurrency / Race Condition', () => {
 
     const balance = ctx.db.db
       .prepare('SELECT * FROM balances WHERE emp_id = ? AND location_id = ?')
-      .get('emp1', 'loc1') as any;
+      .get('emp1', 'loc1') as BalanceRecord;
     expect(balance.reserved).toBe(6);
   });
 
@@ -101,22 +111,26 @@ describe('Flow 8: Concurrency / Race Condition', () => {
     seedBalance(ctx.db, 'emp2', 'loc1', 5);
 
     const [res1, res2] = await Promise.all([
-      request(ctx.app.getHttpServer()).post('/requests').send({
-        empId: 'emp1',
-        locationId: 'loc1',
-        type: 'VACATION',
-        days: 4,
-        startDate: '2026-04-10',
-        endDate: '2026-04-13',
-      }),
-      request(ctx.app.getHttpServer()).post('/requests').send({
-        empId: 'emp2',
-        locationId: 'loc1',
-        type: 'VACATION',
-        days: 4,
-        startDate: '2026-04-10',
-        endDate: '2026-04-13',
-      }),
+      request(ctx.app.getHttpServer() as App)
+        .post('/requests')
+        .send({
+          empId: 'emp1',
+          locationId: 'loc1',
+          type: 'VACATION',
+          days: 4,
+          startDate: '2026-04-10',
+          endDate: '2026-04-13',
+        }),
+      request(ctx.app.getHttpServer() as App)
+        .post('/requests')
+        .send({
+          empId: 'emp2',
+          locationId: 'loc1',
+          type: 'VACATION',
+          days: 4,
+          startDate: '2026-04-10',
+          endDate: '2026-04-13',
+        }),
     ]);
 
     expect(res1.status).toBe(201);

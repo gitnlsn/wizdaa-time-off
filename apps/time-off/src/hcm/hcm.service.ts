@@ -48,7 +48,9 @@ export class HcmService {
       body: JSON.stringify({ empId, locationId, days }),
     });
     if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
       throw new HcmRejectError(
         res.status,
         body.message || 'HCM rejected deduction',
@@ -68,7 +70,9 @@ export class HcmService {
       body: JSON.stringify({ empId, locationId, days }),
     });
     if (!res.ok) {
-      const body = await res.json().catch(() => ({}));
+      const body = (await res.json().catch(() => ({}))) as {
+        message?: string;
+      };
       throw new HcmRejectError(
         res.status,
         body.message || 'HCM reversal failed',

@@ -13,14 +13,16 @@ export class MockHcmServer {
     locationId: string;
     balance: number;
   }> = [];
-  private deductionResponse: { status: number; body: any } = {
-    status: 200,
-    body: { ok: true },
-  };
-  private reversalResponse: { status: number; body: any } = {
-    status: 200,
-    body: { ok: true },
-  };
+  private deductionResponse: { status: number; body: Record<string, unknown> } =
+    {
+      status: 200,
+      body: { ok: true },
+    };
+  private reversalResponse: { status: number; body: Record<string, unknown> } =
+    {
+      status: 200,
+      body: { ok: true },
+    };
 
   constructor() {
     this.app.use(express.json());
@@ -80,14 +82,14 @@ export class MockHcmServer {
 
   setDeductionResponse(
     status: number,
-    body: any = { ok: status === 200 },
+    body: Record<string, unknown> = { ok: status === 200 },
   ): void {
     this.deductionResponse = { status, body };
   }
 
   setReversalResponse(
     status: number,
-    body: any = { ok: status === 200 },
+    body: Record<string, unknown> = { ok: status === 200 },
   ): void {
     this.reversalResponse = { status, body };
   }
