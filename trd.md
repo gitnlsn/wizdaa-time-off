@@ -121,3 +121,283 @@ A time-off request goes through multiple states (submitted, approved, rejected, 
 ### 3.7 Concurrency
 
 Multiple requests from the same employee (or batch operations) can race against each other. Two 3-day requests submitted simultaneously against a 5-day balance should not both succeed. We need transactional guarantees at the local level even though the distributed system as a whole is eventually consistent.
+
+## 4. Proposed Solution
+
+### 4.1 Architecture Overview
+
+The microservice is organized into three internal modules — Request Lifecycle, Balance Management, and Sync Engine — backed by a local SQLite database. It communicates with the HCM via its Realtime API (single-record lookups/writes) and Batch Endpoint (full corpus sync).
+
+```mermaid
+graph TB
+    subgraph Actors
+        EMP[Employee]
+        MGR[Manager]
+    end
+
+    subgraph ExampleHR["ExampleHR (External)"]
+        EHRUI[ExampleHR UI / API Gateway]
+    end
+
+    subgraph TimeOff["Time-Off Microservice (Our Scope)"]
+        RL[Request Lifecycle]
+        BM[Balance Management]
+        SE[Sync Engine]
+        DB[(SQLite)]
+    end
+
+    subgraph HCM["HCM System (External)"]
+        RT[Realtime API]
+        BA[Batch Endpoint]
+        INT[Internal Events<br/>accrual / reset / correction]
+    end
+
+    EMP -- "submit / cancel request<br/>view balance" --> EHRUI
+    MGR -- "approve / reject request" --> EHRUI
+
+    EHRUI -- "POST /requests<br/>PATCH /requests/:id" --> RL
+    EHRUI -- "GET /balances/:empId" --> BM
+
+    RL -- "validate & reserve" --> BM
+    BM -- "read/write" --> DB
+    RL -- "read/write" --> DB
+    SE -- "reconcile" --> DB
+
+    BM -- "deduct / reverse / lookup" --> RT
+    SE -- "pull full corpus" --> BA
+
+    INT -- "modifies balances<br/>independently" --> BA
+    INT -- "reflected in" --> RT
+```
+
+### 4.2 Request State Machine
+
+A time-off request transitions through the following states. Each transition corresponds to a user action, an HCM response, or a sync-driven revalidation.
+
+```
+PENDING --> APPROVED (manager approves + HCM confirms deduction)
+PENDING --> REJECTED (manager rejects)
+PENDING --> CANCELLED (employee cancels before approval)
+PENDING --> INVALID (balance changed, no longer sufficient)
+PENDING --> NEEDS_REVALIDATION (drift detected during sync)
+PENDING --> FAILED (HCM rejects deduction at approval time)
+APPROVED --> CANCELLED (employee cancels + HCM reversal succeeds)
+APPROVED --> CANCEL_FAILED (HCM reversal fails)
+```
+
+### 4.3 Request Submission (Addresses §3.4 Defensive Validation)
+
+When an employee submits a request, the microservice validates the balance locally and reserves it — without calling the HCM. This gives instant feedback while guarding against insufficient balance, even when HCM validation is unreliable.
+
+```mermaid
+sequenceDiagram
+    actor Employee
+    participant EHR as ExampleHR
+    participant RL as Request Lifecycle
+    participant BM as Balance Management
+    participant DB as SQLite
+
+    Employee->>EHR: Submit time-off request<br/>(empId, locationId, dates, type)
+    EHR->>RL: POST /requests
+
+    RL->>BM: Validate balance locally
+    BM->>DB: SELECT balance WHERE empId, locationId
+    DB-->>BM: Current balance (e.g., 10 days)
+
+    alt Sufficient balance
+        BM-->>RL: Validation passed
+        RL->>DB: BEGIN TRANSACTION
+        RL->>DB: INSERT request (status=PENDING)
+        RL->>DB: UPDATE balance (reserve deduction)
+        RL->>DB: COMMIT
+        RL-->>EHR: 201 Created (request with PENDING status)
+        EHR-->>Employee: Request submitted successfully
+    else Insufficient balance
+        BM-->>RL: Validation failed (insufficient balance)
+        RL-->>EHR: 422 Unprocessable Entity
+        EHR-->>Employee: Insufficient balance
+    end
+```
+
+### 4.4 Request Approval (Addresses §3.6 Balance Integrity)
+
+At approval time, the microservice re-validates the local balance (which may have changed via sync since submission), then calls the HCM Realtime API to confirm the deduction. This two-phase check addresses the gap between submission and approval.
+
+```mermaid
+sequenceDiagram
+    actor Manager
+    participant EHR as ExampleHR
+    participant RL as Request Lifecycle
+    participant BM as Balance Management
+    participant DB as SQLite
+    participant HCM as HCM Realtime API
+
+    Manager->>EHR: Approve request (requestId)
+    EHR->>RL: PATCH /requests/:id {status: APPROVED}
+
+    RL->>DB: SELECT request WHERE id = :id
+    DB-->>RL: Request details (empId, locationId, days)
+
+    RL->>BM: Re-validate balance (may have changed via sync)
+    BM->>DB: SELECT balance WHERE empId, locationId
+    DB-->>BM: Current balance
+
+    alt Balance still sufficient
+        BM-->>RL: Re-validation passed
+
+        RL->>HCM: POST /deductions (empId, locationId, days)
+
+        alt HCM confirms deduction
+            HCM-->>RL: 200 OK (deduction confirmed)
+            RL->>DB: BEGIN TRANSACTION
+            RL->>DB: UPDATE request (status=APPROVED)
+            RL->>DB: UPDATE balance (confirm deduction, clear reservation)
+            RL->>DB: COMMIT
+            RL-->>EHR: 200 OK (APPROVED)
+            EHR-->>Manager: Request approved
+        else HCM rejects deduction
+            HCM-->>RL: 409/422 (rejected)
+            RL->>DB: UPDATE request (status=FAILED)
+            RL->>DB: UPDATE balance (release reservation)
+            RL-->>EHR: 409 Conflict (HCM rejected)
+            EHR-->>Manager: Approval failed - balance conflict
+        end
+    else Balance no longer sufficient
+        BM-->>RL: Re-validation failed
+        RL->>DB: UPDATE request (status=INVALID)
+        RL->>DB: UPDATE balance (release reservation)
+        RL-->>EHR: 409 Conflict (balance changed)
+        EHR-->>Manager: Cannot approve - balance insufficient
+    end
+```
+
+### 4.5 Cancellation (Addresses §3.3 Dual-Write)
+
+Cancelling a PENDING request only touches local state. Cancelling an APPROVED request requires reversing the HCM deduction — if the reversal fails, the request enters CANCEL_FAILED for manual resolution.
+
+```mermaid
+sequenceDiagram
+    actor Employee
+    participant EHR as ExampleHR
+    participant RL as Request Lifecycle
+    participant DB as SQLite
+    participant HCM as HCM Realtime API
+
+    Employee->>EHR: Cancel request (requestId)
+    EHR->>RL: PATCH /requests/:id {status: CANCELLED}
+
+    RL->>DB: SELECT request WHERE id = :id
+    DB-->>RL: Request details (status, empId, locationId, days)
+
+    alt Request was PENDING (not yet approved)
+        RL->>DB: BEGIN TRANSACTION
+        RL->>DB: UPDATE request (status=CANCELLED)
+        RL->>DB: UPDATE balance (release reserved days)
+        RL->>DB: COMMIT
+        RL-->>EHR: 200 OK (cancelled)
+        EHR-->>Employee: Request cancelled
+    else Request was APPROVED (already deducted in HCM)
+        RL->>HCM: POST /reversals (empId, locationId, days)
+
+        alt HCM reversal succeeds
+            HCM-->>RL: 200 OK (reversal confirmed)
+            RL->>DB: BEGIN TRANSACTION
+            RL->>DB: UPDATE request (status=CANCELLED)
+            RL->>DB: UPDATE balance (restore deducted days)
+            RL->>DB: COMMIT
+            RL-->>EHR: 200 OK (cancelled + reversed)
+            EHR-->>Employee: Request cancelled, balance restored
+        else HCM reversal fails
+            HCM-->>RL: 500/409 (reversal failed)
+            RL->>DB: UPDATE request (status=CANCEL_FAILED)
+            RL-->>EHR: 502 Bad Gateway (HCM reversal failed)
+            EHR-->>Employee: Cancellation failed - contact HR
+        end
+    end
+```
+
+### 4.6 Batch Sync & Drift Resolution (Addresses §3.2, §3.3, §3.5)
+
+The Sync Engine periodically pulls the full balance corpus from the HCM Batch Endpoint. It compares each record against local state, adopts the HCM value (authoritative), and flags any in-flight requests that are no longer valid under the new balance.
+
+```mermaid
+sequenceDiagram
+    participant HCM as HCM Batch Endpoint
+    participant SE as Sync Engine
+    participant DB as SQLite
+
+    Note over SE: Triggered on schedule or webhook
+
+    SE->>HCM: GET /batch/balances (full corpus)
+    HCM-->>SE: All balances [{empId, locationId, balance, ...}]
+
+    SE->>DB: SELECT all local balances
+    DB-->>SE: Local balance records
+
+    loop For each employee+location in HCM corpus
+        SE->>SE: Compare HCM balance vs local balance
+
+        alt No drift
+            SE->>SE: Skip
+        else Drift detected (HCM != local)
+            SE->>DB: UPDATE balance SET amount = HCM value, synced_at = NOW
+            SE->>DB: SELECT PENDING requests WHERE empId, locationId
+            DB-->>SE: In-flight requests
+
+            alt In-flight requests exceed new balance
+                SE->>DB: UPDATE request SET status=NEEDS_REVALIDATION
+            end
+
+            SE->>DB: INSERT sync_log (empId, old, new, drift_amount)
+        end
+    end
+
+    SE->>DB: UPDATE sync_metadata (last_batch_sync = NOW)
+```
+
+### 4.7 Concurrency Control (Addresses §3.7)
+
+SQLite's `BEGIN IMMEDIATE` transaction mode serializes writes, preventing double-booking. Two concurrent requests against the same balance are processed sequentially — the second sees the reduced balance left by the first.
+
+```mermaid
+sequenceDiagram
+    actor EmpA as Employee (Tab 1)
+    actor EmpB as Employee (Tab 2)
+    participant RL as Request Lifecycle
+    participant DB as SQLite
+
+    Note over DB: Balance: 5 days available
+
+    par Simultaneous submissions
+        EmpA->>RL: POST /requests (3 days)
+        EmpB->>RL: POST /requests (3 days)
+    end
+
+    RL->>DB: BEGIN IMMEDIATE TRANSACTION [A]
+    RL->>DB: SELECT balance (5 days)
+    RL->>DB: 5 >= 3 -> INSERT request A, UPDATE balance to 2
+    RL->>DB: COMMIT [A]
+    RL-->>EmpA: 201 Created
+
+    RL->>DB: BEGIN IMMEDIATE TRANSACTION [B]
+    RL->>DB: SELECT balance (2 days)
+    RL->>DB: 2 >= 3 -> INSUFFICIENT
+    RL->>DB: ROLLBACK [B]
+    RL-->>EmpB: 422 Insufficient balance
+
+    Note over DB: SQLite BEGIN IMMEDIATE<br/>serializes writes.<br/>No double-booking possible.
+```
+
+### 4.8 Event Summary
+
+| # | Flow | Trigger | HCM Call? | State Changes |
+|---|------|---------|-----------|---------------|
+| 1 | Submit request | Employee action | No | Request created (PENDING), balance reserved |
+| 2 | Approve request | Manager action | Yes (deduct) | Request APPROVED or FAILED, balance confirmed or released |
+| 3 | Reject request | Manager action | No | Request REJECTED, reservation released |
+| 4 | Cancel request | Employee action | Only if APPROVED (reverse) | Request CANCELLED or CANCEL_FAILED |
+| 5 | Batch sync | Scheduled/webhook | Yes (read) | Balances reconciled, drifted requests flagged |
+| 6 | Realtime lookup | On-demand | Yes (read) | Single balance updated |
+| 7 | External HCM change | HCM internal | Discovered via sync | Balance updated indirectly |
+| 8 | Concurrent requests | Simultaneous submissions | No | SQLite serialization prevents double-booking |
+| 9 | Drift resolution | Sync detects mismatch | Yes (read) | HCM value adopted, affected requests flagged |
