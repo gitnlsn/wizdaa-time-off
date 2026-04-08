@@ -1,0 +1,13 @@
+{
+  "name": "mock-hcm",
+  "version": "1.0.0",
+  "description": "Standalone mock HCM server that simulates balance management with stateful deductions, reversals, and drift scenarios",
+  "main": "server.js",
+  "type": "module",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.0"
+  }
+}
