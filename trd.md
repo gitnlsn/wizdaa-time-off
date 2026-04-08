@@ -401,3 +401,53 @@ sequenceDiagram
 | 7 | External HCM change | HCM internal | Discovered via sync | Balance updated indirectly |
 | 8 | Concurrent requests | Simultaneous submissions | No | SQLite serialization prevents double-booking |
 | 9 | Drift resolution | Sync detects mismatch | Yes (read) | HCM value adopted, affected requests flagged |
+
+## 5. Alternatives Considered
+
+### 5.1 No Local State — Always Query HCM (Rejected)
+
+**Approach:** Skip the local cache entirely. Every balance check, request validation, and approval calls the HCM Realtime API directly.
+
+**Why rejected:** As discussed in §3.1, this couples our availability to the HCM, introduces unacceptable latency for page loads, and doesn't eliminate the need for local state — we still need to track pending requests, which the HCM has no concept of. Rate limits on enterprise HCMs also make this impractical at scale.
+
+**Trade-off:** We accepted eventual consistency in exchange for responsiveness and independence.
+
+### 5.2 Event Sourcing / CQRS (Deferred)
+
+**Approach:** Model every balance mutation as an immutable event (BalanceReserved, DeductionConfirmed, SyncDriftDetected, etc.). Derive current state by replaying the event log. Use CQRS to separate the read model (balance queries) from the write model (state transitions).
+
+**Why deferred:** Event sourcing provides excellent auditability and makes it trivial to answer "what happened between sync X and sync Y?" However, it introduces significant infrastructure complexity (event store, projections, eventual consistency of read models) that is disproportionate for the current scale. Our sync_logs table already captures drift events for auditing.
+
+**When to reconsider:** If the system needs to support undo/replay, multi-region replication, or complex event-driven workflows (e.g., cascading approval chains), event sourcing becomes more justified.
+
+### 5.3 Optimistic Locking vs. Pessimistic Locking (Pessimistic Chosen)
+
+**Approach (optimistic):** Allow concurrent requests to proceed without locks. Add a `version` column to balances; on write, check that the version hasn't changed since read. If it has, retry.
+
+**Approach (pessimistic — chosen):** Use SQLite's `BEGIN IMMEDIATE` to serialize all writes to a given balance. Only one transaction can hold the write lock at a time.
+
+**Why pessimistic was chosen:** SQLite is inherently single-writer. `BEGIN IMMEDIATE` leverages this constraint rather than fighting it. Optimistic locking would add retry logic, version columns, and complexity — all to work around a concurrency model that SQLite already handles natively. For a microservice with a single SQLite database, pessimistic locking is simpler and equally correct.
+
+**When to reconsider:** If we migrate to PostgreSQL or another multi-writer database, optimistic locking (or `SELECT ... FOR UPDATE`) may offer better throughput under high concurrency.
+
+### 5.4 Polling vs. Webhook-Driven Sync (Polling Chosen Initially)
+
+**Approach (polling):** The microservice triggers batch sync on a schedule (e.g., every 15 minutes) via `POST /sync/batch`.
+
+**Approach (webhook):** The HCM pushes balance change notifications to a webhook endpoint on our microservice in real time.
+
+**Why polling was chosen initially:** Not all HCM systems support outbound webhooks. Polling is universally compatible and simpler to implement. It also gives us control over sync timing and load.
+
+**Trade-off:** Polling introduces a staleness window (up to the poll interval) where local balances may not reflect HCM changes. For most time-off use cases, a 15-minute staleness window is acceptable — employees don't typically need sub-minute balance accuracy.
+
+**Future enhancement:** If the HCM supports webhooks, adding a `POST /sync/webhook` endpoint to receive push notifications would reduce staleness to near-zero for supported HCMs, while keeping polling as a fallback.
+
+### 5.5 Auto-Recovery vs. Manual Flagging of Drifted Requests (Manual Chosen)
+
+**Approach (auto-recovery):** When batch sync detects that a pending request's balance is no longer sufficient, automatically cancel the request and notify the employee.
+
+**Approach (manual — chosen):** Flag the request as `NEEDS_REVALIDATION` and require a human (manager or HR) to re-review it.
+
+**Why manual was chosen:** Auto-cancellation creates a poor employee experience — an employee might see their approved-pending request disappear without context. It also makes assumptions about business policy (maybe the manager would still approve a borderline request). Flagging preserves human judgment and avoids false negatives from sync timing issues (e.g., a balance dip that gets corrected in the next sync cycle).
+
+**Trade-off:** Flagged requests require manual intervention, which could accumulate if drift is frequent. The sync_logs table helps HR identify patterns and root causes.
